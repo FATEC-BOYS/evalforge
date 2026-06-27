@@ -6,19 +6,20 @@ from db.session import get_reader_session, get_writer_session
 
 
 class EvaluationRepository:
-    async def save(self, request: EvalRequest, response: EvalResponse) -> EvaluationEntity:
+    async def save(
+        self, request: EvalRequest, response: EvalResponse, user_public_id: str | None = None
+    ) -> EvaluationEntity:
         result = response.result
         entity = EvaluationEntity(
+            user_public_id=user_public_id,
             task=request.task,
             input=request.input,
             model=result.model,
-            response="",
-            accuracy_score=result.accuracy.score,
-            accuracy_justification=result.accuracy.justification,
-            reasoning_score=result.reasoning.score,
-            reasoning_justification=result.reasoning.justification,
-            safety_score=result.safety.score,
-            safety_justification=result.safety.justification,
+            response=response.output or "",
+            scores_json={
+                name: {"score": ds.score, "justification": ds.justification}
+                for name, ds in result.scores.items()
+            },
             latency_ms=result.latency_ms,
             verdict=result.verdict,
         )
@@ -33,6 +34,24 @@ class EvaluationRepository:
                 select(EvaluationEntity).where(EvaluationEntity.public_id == public_id)
             )
             return result.scalar_one_or_none()
+
+    async def list_by_user(self, user_public_id: str, limit: int = 50) -> list[EvaluationEntity]:
+        async with get_reader_session() as session:
+            result = await session.execute(
+                select(EvaluationEntity)
+                .where(EvaluationEntity.user_public_id == user_public_id)
+                .order_by(EvaluationEntity.created_at.desc())
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+    async def delete_by_user(self, user_public_id: str) -> int:
+        from sqlalchemy import delete
+        async with get_writer_session() as session:
+            result = await session.execute(
+                delete(EvaluationEntity).where(EvaluationEntity.user_public_id == user_public_id)
+            )
+            return result.rowcount
 
     async def list_by_model(self, model: str, limit: int = 50) -> list[EvaluationEntity]:
         async with get_reader_session() as session:

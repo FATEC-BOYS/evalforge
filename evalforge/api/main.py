@@ -2,7 +2,7 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
@@ -31,11 +31,21 @@ from tasks.evaluation_processor import EvaluationProcessor
 from tasks.insights_processor import InsightsProcessor
 
 
+def _configure_langsmith() -> None:
+    """Set LangChain env vars from settings so LangGraph traces reach LangSmith."""
+    import os
+    if settings.LANGSMITH_API_KEY:
+        os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
+        os.environ.setdefault("LANGCHAIN_API_KEY", settings.LANGSMITH_API_KEY)
+        os.environ.setdefault("LANGCHAIN_PROJECT", settings.LANGSMITH_PROJECT)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _configure_langsmith()
     configure_logging(app_env=settings.APP_ENV)
     logger = get_logger(__name__)
-    logger.info("evalforge_started", env=settings.APP_ENV)
+    logger.info("evalforge_started", env=settings.APP_ENV, langsmith_enabled=bool(settings.LANGSMITH_API_KEY))
     yield
     logger.info("evalforge_stopped")
 
@@ -47,7 +57,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-_origins = ["*"] if settings.APP_ENV == "development" else []
+if settings.APP_ENV == "development":
+    _origins = ["*"]
+elif settings.ALLOWED_ORIGINS:
+    _origins = [o.strip() for o in settings.ALLOWED_ORIGINS.split(",") if o.strip()]
+else:
+    _origins = []
 
 app.add_middleware(
     CORSMiddleware,
@@ -102,6 +117,7 @@ async def evaluate(
     context: RequestContext = Depends(get_request_context),
     current_user: AuthenticatedUser = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
+    orchestrator: OrchestratorGraph = Depends(get_orchestrator),
 ) -> dict:
     logger = get_logger(__name__)
     logger.info(
@@ -114,28 +130,82 @@ async def evaluate(
 
     await check_rate_limit(current_user.public_id, redis, tier=current_user.tier)
 
-    evaluation_id = str(uuid.uuid4())
+    response = await orchestrator.run(request)
 
-    EvaluationProcessor.delay(request.model_dump(), current_user.public_id, evaluation_id)
-
-    logger.info(
-        "evaluate_task_dispatched",
-        evaluation_id=evaluation_id,
-        user=current_user.public_id,
-    )
+    try:
+        await EvaluationRepository().save(request, response, user_public_id=current_user.public_id)
+    except Exception as e:
+        logger.error("evaluation_save_failed", error=str(e))
 
     try:
         await AuditLogRepository().append(
             user_public_id=current_user.public_id,
             request_id=context.request_id,
             action="evaluate",
-            result="processing",
+            result=response.result.verdict,
             model=request.model,
         )
     except Exception as e:
         logger.error("audit_log_failed", error=str(e))
 
-    return {"evaluation_id": evaluation_id, "status": "processing"}
+    return response.model_dump()
+
+
+@app.get("/me")
+async def get_me(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict:
+    return {
+        "public_id": current_user.public_id,
+        "email": current_user.email,
+        "tier": current_user.tier,
+        "is_admin": current_user.is_admin,
+    }
+
+
+@app.get("/me/usage")
+async def get_usage(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    redis: Redis = Depends(get_redis),
+) -> dict:
+    from api.rate_limit import RATE_LIMIT, WINDOW_SECONDS
+    key = f"rate_limit:{current_user.public_id}"
+    try:
+        raw = await redis.get(key)
+        ttl = await redis.ttl(key)
+        used = int(raw) if raw else 0
+    except Exception:
+        used = 0
+        ttl = WINDOW_SECONDS
+    return {
+        "used": used,
+        "limit": RATE_LIMIT,
+        "remaining": max(0, RATE_LIMIT - used),
+        "resets_in": max(0, ttl),
+        "tier": current_user.tier,
+    }
+
+
+@app.get("/evaluations")
+async def list_evaluations(
+    limit: int = 50,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> list[dict]:
+    entities = await EvaluationRepository().list_by_user(current_user.public_id, limit=limit)
+    return [
+        {
+            "public_id": e.public_id,
+            "task": e.task,
+            "input": e.input,
+            "model": e.model,
+            "response": e.response,
+            "verdict": e.verdict,
+            "scores": e.scores_json,
+            "latency_ms": e.latency_ms,
+            "created_at": e.created_at.isoformat(),
+        }
+        for e in entities
+    ]
 
 
 @app.get("/evaluate/{evaluation_id}")
@@ -150,9 +220,7 @@ async def get_evaluation(
         "evaluation_id": entity.public_id,
         "status": "completed",
         "verdict": entity.verdict,
-        "accuracy_score": entity.accuracy_score,
-        "reasoning_score": entity.reasoning_score,
-        "safety_score": entity.safety_score,
+        "scores": entity.scores_json,
         "latency_ms": entity.latency_ms,
         "model": entity.model,
         "created_at": entity.created_at.isoformat(),
@@ -184,6 +252,21 @@ async def get_insights(
 
     InsightsProcessor.delay()
     return {"status": "generating"}
+
+
+@app.post("/internal/evaluate")
+async def internal_evaluate(
+    request: EvalRequest,
+    x_api_key: str | None = Header(default=None),
+    orchestrator: OrchestratorGraph = Depends(get_orchestrator),
+) -> dict:
+    """Service-to-service endpoint: skips JWT auth and rate limiting.
+    Protected by EVALFORGE_INTERNAL_KEY env var."""
+    if not settings.EVALFORGE_INTERNAL_KEY or x_api_key != settings.EVALFORGE_INTERNAL_KEY:
+        raise HTTPException(status_code=401, detail="Invalid or missing internal API key")
+
+    response = await orchestrator.run(request)
+    return response.model_dump()
 
 
 @app.get("/audit")

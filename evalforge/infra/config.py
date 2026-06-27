@@ -5,14 +5,16 @@ _VALID_ENVS = {"development", "staging", "production"}
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     ANTHROPIC_API_KEY: str
     OPENAI_API_KEY: str | None = None
     APP_ENV: str
+    EVALUATOR_MODEL: str = "claude-sonnet-4-6"
     LOG_LEVEL: str = "INFO"
-    LANGSMITH_API_KEY: str
-    LANGSMITH_PROJECT: str
+    LANGSMITH_API_KEY: str | None = None
+    LANGSMITH_PROJECT: str = "evalforge"
+    LANGCHAIN_TRACING_V2: str = "false"
     DATABASE_URL: str
     DATABASE_READER_URL: str
     REDIS_URL: str
@@ -20,9 +22,12 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRATION_MINUTES: int = 60
 
+    EVALFORGE_INTERNAL_KEY: str | None = None
+
     STRIPE_SECRET_KEY: str | None = None
     STRIPE_WEBHOOK_SECRET: str | None = None
     STRIPE_PRO_PRICE_ID: str | None = None
+    ALLOWED_ORIGINS: str = ""
 
     @field_validator("STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_PRO_PRICE_ID")
     @classmethod
@@ -33,8 +38,6 @@ class Settings(BaseSettings):
 
     @field_validator(
         "ANTHROPIC_API_KEY",
-        "LANGSMITH_API_KEY",
-        "LANGSMITH_PROJECT",
         "DATABASE_URL",
         "DATABASE_READER_URL",
         "REDIS_URL",

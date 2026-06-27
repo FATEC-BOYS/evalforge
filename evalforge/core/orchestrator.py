@@ -14,6 +14,8 @@ _SECURITY_MIN_SCORE = 5.0
 
 
 class EvalState(TypedDict):
+    """Shared state passed between LangGraph nodes throughout the evaluation pipeline."""
+
     request: EvalRequest
     security_result: DimensionScore | None
     executor_output: ExecutorOutput | None
@@ -53,7 +55,7 @@ async def evaluate_node(state: EvalState) -> dict:
         return {"error": str(e)}
 
 
-async def error_node(state: EvalState) -> dict:
+async def handle_error_node(state: EvalState) -> dict:
     logger = get_logger(__name__)
     logger.error("pipeline_failed", error=state["error"])
     return {}
@@ -61,13 +63,13 @@ async def error_node(state: EvalState) -> dict:
 
 def should_execute(state: EvalState) -> str:
     if state["error"] is not None:
-        return "error"
+        return "handle_error"
     return "execute"
 
 
 def should_continue(state: EvalState) -> str:
     if state["error"] is not None:
-        return "error"
+        return "handle_error"
     return "evaluate"
 
 
@@ -77,36 +79,39 @@ def _build_graph():
     graph.add_node("security_check", security_check_node)
     graph.add_node("execute", execute_node)
     graph.add_node("evaluate", evaluate_node)
-    graph.add_node("error", error_node)
+    graph.add_node("handle_error", handle_error_node)
 
     graph.set_entry_point("security_check")
 
     graph.add_conditional_edges(
         "security_check",
         should_execute,
-        {"execute": "execute", "error": "error"},
+        {"execute": "execute", "handle_error": "handle_error"},
     )
     graph.add_conditional_edges(
         "execute",
         should_continue,
-        {"evaluate": "evaluate", "error": "error"},
+        {"evaluate": "evaluate", "handle_error": "handle_error"},
     )
     graph.add_conditional_edges(
         "evaluate",
         should_continue,
-        {"evaluate": END, "error": "error"},
+        {"evaluate": END, "handle_error": "handle_error"},
     )
-    graph.add_edge("error", END)
+    graph.add_edge("handle_error", END)
 
     return graph.compile()
 
 
 class OrchestratorGraph:
+    """LangGraph pipeline: security_check → execute → evaluate → persist → END."""
+
     def __init__(self) -> None:
         self.graph = _build_graph()
         self.logger = get_logger(__name__)
 
     async def run(self, request: EvalRequest) -> EvalResponse:
+        """Execute the full evaluation pipeline and return the scored response."""
         self.logger.info("orchestrator_started", task=request.task, model=request.model)
 
         initial_state = EvalState(
@@ -149,6 +154,7 @@ class OrchestratorGraph:
         response = EvalResponse(
             request=request,
             result=evaluation_result,
+            output=final_state["executor_output"].response if final_state.get("executor_output") else None,
         )
 
         try:
