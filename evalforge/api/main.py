@@ -1,7 +1,7 @@
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
@@ -218,6 +218,21 @@ async def get_evaluation(
         "model": entity.model,
         "created_at": entity.created_at.isoformat(),
     }
+
+
+@app.post("/internal/evaluate")
+async def internal_evaluate(
+    request: EvalRequest,
+    x_api_key: str | None = Header(default=None),
+    orchestrator: OrchestratorGraph = Depends(get_orchestrator),
+) -> dict:
+    """Service-to-service endpoint: skips JWT auth and rate limiting.
+    Protected by EVALFORGE_INTERNAL_KEY env var."""
+    if not settings.EVALFORGE_INTERNAL_KEY or x_api_key != settings.EVALFORGE_INTERNAL_KEY:
+        raise HTTPException(status_code=401, detail="Invalid or missing internal API key")
+
+    response = await orchestrator.run(request)
+    return response.model_dump()
 
 
 @app.get("/audit")
